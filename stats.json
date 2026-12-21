@@ -1,0 +1,17 @@
+{
+  "updated_utc": "2026-12-21 20:54",
+  "real_test": true,
+  "total": 1716,
+  "protocols": {
+    "vless": 683,
+    "trojan": 10,
+    "ss": 1023
+  },
+  "countries": {
+    "NL": 137,
+    "FI": 11,
+    "DE": 123,
+    "US": 702,
+    "NO": 4
+  }
+}
