@@ -1,0 +1,219 @@
+"""Real health test: run Xray-core and fetch a 204 page THROUGH each proxy.
+
+Many configs share one Xray process (one local SOCKS port per config), so
+thousands of configs can be tested in a few minutes. A config is "healthy"
+only if it succeeds in ALL rounds. Result is sorted by median latency.
+"""
+import json, os, shutil, socket, statistics, subprocess, tempfile, time
+import urllib.parse as up
+from concurrent.futures import ThreadPoolExecutor
+
+XRAY = os.getenv("XRAY_BIN") or shutil.which("xray")
+ROUNDS = int(os.getenv("TEST_ROUNDS", "2"))
+TIMEOUT = float(os.getenv("TEST_TIMEOUT", "6"))
+BATCH = int(os.getenv("TEST_BATCH", "150"))
+BASE_PORT = int(os.getenv("TEST_BASE_PORT", "20000"))
+BUDGET = float(os.getenv("TEST_BUDGET", "1800"))     # seconds
+MAX_TEST = int(os.getenv("TEST_MAX", "5000"))
+T_HOST = os.getenv("TEST_HOST", "cp.cloudflare.com")
+T_PORT = int(os.getenv("TEST_PORT", "80"))
+T_PATH = os.getenv("TEST_PATH", "/generate_204")
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def _q(query):
+    return {k: v[0] for k, v in up.parse_qs(query or "", keep_blank_values=True).items()}
+
+
+def _flag(p, *names):
+    return any(p.get(n) in ("1", "true", "True") for n in names)
+
+
+def _stream(proto, p, host):
+    net = p.get("type", "tcp") or "tcp"
+    sec = p.get("security", "tls" if proto == "trojan" else "none") or "none"
+    if net in ("kcp", "quic", "h2", "http", "mkcp"):
+        return None
+    if net == "tcp" and p.get("headerType", "none") not in ("none", ""):
+        return None
+    s = {"network": net, "security": sec}
+    if sec == "tls":
+        t = {"serverName": p.get("sni") or p.get("host") or host,
+             "allowInsecure": _flag(p, "allowInsecure", "insecure")}
+        if p.get("fp"):
+            t["fingerprint"] = p["fp"]
+        if p.get("alpn"):
+            t["alpn"] = p["alpn"].split(",")
+        s["tlsSettings"] = t
+    elif sec == "reality":
+        if not p.get("pbk"):
+            return None
+        s["realitySettings"] = {"serverName": p.get("sni", ""), "fingerprint": p.get("fp") or "chrome",
+                                "publicKey": p["pbk"], "shortId": p.get("sid", ""),
+                                "spiderX": p.get("spx", "")}
+    elif sec != "none":
+        return None
+    path, hh = p.get("path", "/") or "/", p.get("host", "")
+    if net == "ws":
+        s["wsSettings"] = {"path": path, "headers": {"Host": hh} if hh else {}}
+    elif net == "grpc":
+        s["grpcSettings"] = {"serviceName": p.get("serviceName", ""), "multiMode": p.get("mode") == "multi"}
+    elif net == "httpupgrade":
+        s["httpupgradeSettings"] = {"path": path, "host": hh}
+    elif net in ("xhttp", "splithttp"):
+        s["network"] = "xhttp"
+        s["xhttpSettings"] = {"path": path, "host": hh, "mode": p.get("mode", "auto")}
+    elif net != "tcp":
+        return None
+    return s
+
+
+def build_outbound(it, tag):
+    p, proto, host, port = _q(it.get("query")), it["proto"], it["host"], it["port"]
+    ui = it["userinfo"]
+    if proto == "ss":
+        if "plugin" in p or ":" not in ui:
+            return None
+        method, _, pw = ui.partition(":")
+        return {"tag": tag, "protocol": "shadowsocks", "settings": {"servers": [
+            {"address": host, "port": port, "method": method, "password": pw}]}}
+    st = _stream(proto, p, host)
+    if not st:
+        return None
+    ui = up.unquote(ui)
+    if proto == "vless":
+        user = {"id": ui, "encryption": p.get("encryption") or "none"}
+        if p.get("flow"):
+            user["flow"] = p["flow"]
+        return {"tag": tag, "protocol": "vless", "streamSettings": st,
+                "settings": {"vnext": [{"address": host, "port": port, "users": [user]}]}}
+    if proto == "trojan":
+        return {"tag": tag, "protocol": "trojan", "streamSettings": st,
+                "settings": {"servers": [{"address": host, "port": port, "password": ui}]}}
+    return None
+
+
+def _recvn(s, n):
+    buf = b""
+    while len(buf) < n:
+        c = s.recv(n - len(buf))
+        if not c:
+            raise OSError("closed")
+        buf += c
+    return buf
+
+
+def probe(port):
+    """Latency in ms of one request through the SOCKS port, or None."""
+    t0 = time.time()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as s:
+            s.settimeout(TIMEOUT)
+            s.sendall(b"\x05\x01\x00")
+            if _recvn(s, 2) != b"\x05\x00":
+                return None
+            h = T_HOST.encode()
+            s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + T_PORT.to_bytes(2, "big"))
+            head = _recvn(s, 4)
+            if head[1] != 0:
+                return None
+            _recvn(s, {1: 4, 4: 16}.get(head[3], 0) + 2) if head[3] != 3 else _recvn(s, _recvn(s, 1)[0] + 2)
+            s.sendall(f"GET {T_PATH} HTTP/1.1\r\nHost: {T_HOST}\r\nConnection: close\r\n\r\n".encode())
+            line = s.recv(64)
+            if not (line.startswith(b"HTTP/1.1 204") or line.startswith(b"HTTP/1.0 204")
+                    or line.startswith(b"HTTP/1.1 200")):
+                return None
+            return (time.time() - t0) * 1000
+    except Exception:
+        return None
+
+
+def _wait_ready(proc, port, limit=10):
+    end = time.time() + limit
+    while time.time() < end:
+        if proc.poll() is not None:
+            return False
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def run_batch(batch, deadline):
+    """batch: list of (item, outbound). Returns list of (item, [latencies])."""
+    if not batch or time.time() > deadline:
+        return []
+    inb, outs, rules = [], [], []
+    for n, (_, ob) in enumerate(batch):
+        ob = dict(ob, tag=f"o{n}")
+        outs.append(ob)
+        inb.append({"tag": f"i{n}", "listen": "127.0.0.1", "port": BASE_PORT + n, "protocol": "socks",
+                    "settings": {"auth": "noauth", "udp": False}})
+        rules.append({"type": "field", "inboundTag": [f"i{n}"], "outboundTag": f"o{n}"})
+    cfg = {"log": {"loglevel": "none"}, "inbounds": inb,
+           "outbounds": outs + [{"tag": "direct", "protocol": "freedom"}],
+           "routing": {"domainStrategy": "AsIs", "rules": rules}}
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(cfg, f)
+    proc = subprocess.Popen([XRAY, "run", "-c", f.name], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        if not _wait_ready(proc, BASE_PORT + len(batch) - 1):
+            proc.kill()
+            proc.wait()
+            if len(batch) == 1:
+                return []                      # config Xray refuses -> drop
+            mid = len(batch) // 2              # bisect to isolate the bad one
+            return run_batch(batch[:mid], deadline) + run_batch(batch[mid:], deadline)
+        alive = list(range(len(batch)))
+        lat = {i: [] for i in alive}
+        for _ in range(ROUNDS):
+            with ThreadPoolExecutor(max(1, len(alive))) as ex:
+                res = list(ex.map(lambda i: probe(BASE_PORT + i), alive))
+            nxt = []
+            for i, ms in zip(alive, res):
+                if ms is not None:
+                    lat[i].append(ms)
+                    nxt.append(i)
+            alive = nxt
+            if not alive:
+                break
+        return [(batch[i][0], lat[i]) for i in alive]
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        os.unlink(f.name)
+
+
+def run(items):
+    if not XRAY or not os.path.exists(XRAY):
+        raise SystemExit("REAL_TEST=1 but Xray binary not found (set XRAY_BIN)")
+    cand = []
+    for it in items:
+        ob = build_outbound(it, "x")
+        if ob:
+            cand.append((it, ob))
+    log(f"real test: {len(cand)}/{len(items)} convertible to Xray")
+    cand = cand[:MAX_TEST]
+    deadline = time.time() + BUDGET
+    healthy = []
+    for k in range(0, len(cand), BATCH):
+        if time.time() > deadline:
+            log("real test: time budget reached, stopping")
+            break
+        got = run_batch(cand[k:k + BATCH], deadline)
+        for it, lat in got:
+            it["latency"] = round(statistics.median(lat))
+            healthy.append(it)
+        log(f"  batch {k // BATCH + 1}: +{len(got)} healthy (total {len(healthy)})")
+    healthy.sort(key=lambda x: x["latency"])
+    return healthy
