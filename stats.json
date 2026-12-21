@@ -1,0 +1,16 @@
+{
+  "updated_utc": "2026-12-21 18:08",
+  "total": 3705,
+  "protocols": {
+    "vless": 2116,
+    "trojan": 338,
+    "ss": 1251
+  },
+  "countries": {
+    "NL": 254,
+    "FI": 45,
+    "DE": 282,
+    "US": 1500,
+    "NO": 7
+  }
+}
