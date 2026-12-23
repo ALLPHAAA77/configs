@@ -4,7 +4,7 @@ Many configs share one Xray process (one local SOCKS port per config), so
 thousands of configs can be tested in a few minutes. A config is "healthy"
 only if it succeeds in ALL rounds. Result is sorted by median latency.
 """
-import json, os, shutil, socket, statistics, subprocess, tempfile, time
+import json, os, re, shutil, socket, statistics, subprocess, tempfile, time
 import urllib.parse as up
 from concurrent.futures import ThreadPoolExecutor
 
@@ -121,10 +121,19 @@ def probe(port):
             if head[1] != 0:
                 return None
             _recvn(s, {1: 4, 4: 16}.get(head[3], 0) + 2) if head[3] != 3 else _recvn(s, _recvn(s, 1)[0] + 2)
-            s.sendall(f"GET {T_PATH} HTTP/1.1\r\nHost: {T_HOST}\r\nConnection: close\r\n\r\n".encode())
-            line = s.recv(64)
-            if not (line.startswith(b"HTTP/1.1 204") or line.startswith(b"HTTP/1.0 204")
-                    or line.startswith(b"HTTP/1.1 200")):
+            s.sendall(
+                f"GET {T_PATH} HTTP/1.1\\r\\n"
+                f"Host: {T_HOST}\\r\\n"
+                "User-Agent: v2ray-healthcheck/1.0\\r\\n"
+                "Connection: close\\r\\n\\r\\n".encode()
+            )
+
+            # TCP recv() can return a partial status line; read the full line.
+            with s.makefile("rb") as response:
+                status_line = response.readline(4096).strip()
+
+            match = re.match(rb"^HTTP/1\\.[01] ([0-9]{3})(?:\\s|$)", status_line)
+            if not match or int(match.group(1)) not in (200, 204):
                 return None
             return (time.time() - t0) * 1000
     except Exception:
