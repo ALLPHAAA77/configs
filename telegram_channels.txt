@@ -1,0 +1,5 @@
+# One PUBLIC channel per line: @name, name, or https://t.me/name
+# Check that https://t.me/s/NAME opens in a browser and shows messages.
+# Invite links (t.me/+xxxx) are private and are skipped.
+persianvpnhub
+makvaslim
