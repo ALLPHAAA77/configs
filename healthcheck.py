@@ -18,6 +18,8 @@ MAX_TEST = int(os.getenv("TEST_MAX", "5000"))
 T_HOST = os.getenv("TEST_HOST", "cp.cloudflare.com")
 T_PORT = int(os.getenv("TEST_PORT", "80"))
 T_PATH = os.getenv("TEST_PATH", "/generate_204")
+DEBUG_PROBE = os.getenv("DEBUG_PROBE", "0") == "1"   # extra logging on probe failures
+DEBUG_CONFIG = os.getenv("DEBUG_CONFIG", "0") == "1" # log first outbound config
 
 
 def log(*a):
@@ -106,40 +108,31 @@ def _recvn(s, n):
     return buf
 
 
-
 def probe(port):
     """Latency in ms of one request through the SOCKS port, or None."""
     t0 = time.time()
-
     try:
-        with socket.create_connection(
-            ("127.0.0.1", port), timeout=TIMEOUT
-        ) as s:
-
+        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as s:
             s.settimeout(TIMEOUT)
 
             # SOCKS5 greeting
             s.sendall(b"\x05\x01\x00")
-
-            if _recvn(s, 2) != b"\x05\x00":
+            greet = _recvn(s, 2)
+            if greet != b"\x05\x00":
+                if DEBUG_PROBE:
+                    log(f"    p{port}: bad greeting {greet!r}")
                 return None
 
-            # SOCKS5 CONNECT request
+            # SOCKS5 CONNECT (domain)
             h = T_HOST.encode()
-
             if len(h) > 255:
                 return None
-
-            s.sendall(
-                b"\x05\x01\x00\x03"
-                + bytes([len(h)])
-                + h
-                + T_PORT.to_bytes(2, "big")
-            )
+            s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + T_PORT.to_bytes(2, "big"))
 
             head = _recvn(s, 4)
-
             if head[0] != 5 or head[1] != 0:
+                if DEBUG_PROBE:
+                    log(f"    p{port}: CONNECT rep={head[1] if len(head) > 1 else '?'} raw={head!r}")
                 return None
 
             # Read SOCKS5 bound address
@@ -151,6 +144,8 @@ def probe(port):
                 length = _recvn(s, 1)[0]
                 _recvn(s, length + 2)
             else:
+                if DEBUG_PROBE:
+                    log(f"    p{port}: bad ATYP {head[3]}")
                 return None
 
             # Send a valid HTTP request
@@ -161,44 +156,43 @@ def probe(port):
                 "Connection: close\r\n"
                 "\r\n"
             )
-
             s.sendall(request.encode("ascii"))
 
-            # Read the complete HTTP status line
             with s.makefile("rb") as response:
                 status_line = response.readline(4096).strip()
 
-            # Validate HTTP response
-            match = re.match(
-                rb"^HTTP/1\.[01] ([0-9]{3})(?:\s|$)",
-                status_line
-            )
-
+            match = re.match(rb"^HTTP/1\.[01] ([0-9]{3})(?:\s|$)", status_line)
             if not match:
+                if DEBUG_PROBE:
+                    log(f"    p{port}: bad status line {status_line[:80]!r}")
                 return None
 
             status = int(match.group(1))
-
             if status not in (200, 204):
+                if DEBUG_PROBE:
+                    log(f"    p{port}: HTTP {status}")
                 return None
 
             return (time.time() - t0) * 1000
 
-    except Exception:
+    except Exception as e:
+        if DEBUG_PROBE:
+            log(f"    p{port}: EXC {type(e).__name__}: {e}")
         return None
-
 
 
 def _wait_ready(proc, port, limit=10):
     end = time.time() + limit
     while time.time() < end:
         if proc.poll() is not None:
+            log(f"    xray EXITED code={proc.returncode}")
             return False
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
             return True
         except OSError:
             time.sleep(0.2)
+    log(f"    xray NOT READY in {limit}s (port {port})")
     return False
 
 
@@ -206,31 +200,50 @@ def run_batch(batch, deadline):
     """batch: list of (item, outbound). Returns list of (item, [latencies])."""
     if not batch or time.time() > deadline:
         return []
+
     inb, outs, rules = [], [], []
     for n, (_, ob) in enumerate(batch):
         ob = dict(ob, tag=f"o{n}")
         outs.append(ob)
-        inb.append({"tag": f"i{n}", "listen": "127.0.0.1", "port": BASE_PORT + n, "protocol": "socks",
-                    "settings": {"auth": "noauth", "udp": False}})
+        inb.append({"tag": f"i{n}", "listen": "127.0.0.1", "port": BASE_PORT + n,
+                    "protocol": "socks", "settings": {"auth": "noauth", "udp": False}})
         rules.append({"type": "field", "inboundTag": [f"i{n}"], "outboundTag": f"o{n}"})
-    cfg = {"log": {"loglevel": "none"}, "inbounds": inb,
+
+    cfg = {"log": {"loglevel": "warning"}, "inbounds": inb,
            "outbounds": outs + [{"tag": "direct", "protocol": "freedom"}],
            "routing": {"domainStrategy": "AsIs", "rules": rules}}
+
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(cfg, f)
-    proc = subprocess.Popen([XRAY, "run", "-c", f.name], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+        cfg_path = f.name
+
+    err_path = cfg_path + ".err"
+    errf = open(err_path, "w")
+    try:
+        proc = subprocess.Popen([XRAY, "run", "-c", cfg_path],
+                                stdout=subprocess.DEVNULL, stderr=errf)
+    finally:
+        errf.close()
+
     try:
         if not _wait_ready(proc, BASE_PORT + len(batch) - 1):
             proc.kill()
             proc.wait()
+            err = ""
+            try:
+                with open(err_path, "rb") as f:
+                    err = f.read().decode("utf-8", errors="ignore")[:500]
+            except Exception:
+                pass
+            log(f"    bisect: batch of {len(batch)} failed to start; stderr={err!r}")
             if len(batch) == 1:
-                return []                      # config Xray refuses -> drop
-            mid = len(batch) // 2              # bisect to isolate the bad one
+                return []
+            mid = len(batch) // 2
             return run_batch(batch[:mid], deadline) + run_batch(batch[mid:], deadline)
+
         alive = list(range(len(batch)))
         lat = {i: [] for i in alive}
-        for _ in range(ROUNDS):
+        for rnd in range(ROUNDS):
             with ThreadPoolExecutor(max(1, len(alive))) as ex:
                 res = list(ex.map(lambda i: probe(BASE_PORT + i), alive))
             nxt = []
@@ -238,10 +251,12 @@ def run_batch(batch, deadline):
                 if ms is not None:
                     lat[i].append(ms)
                     nxt.append(i)
+            log(f"    round {rnd + 1}: {len(nxt)}/{len(res)} survived")
             alive = nxt
             if not alive:
                 break
         return [(batch[i][0], lat[i]) for i in alive]
+
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -249,18 +264,29 @@ def run_batch(batch, deadline):
                 proc.wait(5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        os.unlink(f.name)
+        for p in (cfg_path, err_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 def run(items):
     if not XRAY or not os.path.exists(XRAY):
         raise SystemExit("REAL_TEST=1 but Xray binary not found (set XRAY_BIN)")
+
     cand = []
     for it in items:
         ob = build_outbound(it, "x")
         if ob:
             cand.append((it, ob))
     log(f"real test: {len(cand)}/{len(items)} convertible to Xray")
+
+    if DEBUG_CONFIG and cand:
+        log("first item: " + json.dumps({k: v for k, v in cand[0][0].items()
+                                         if k != "base"}, default=str))
+        log("first outbound: " + json.dumps(cand[0][1]))
+
     cand = cand[:MAX_TEST]
     deadline = time.time() + BUDGET
     healthy = []
@@ -273,5 +299,6 @@ def run(items):
             it["latency"] = round(statistics.median(lat))
             healthy.append(it)
         log(f"  batch {k // BATCH + 1}: +{len(got)} healthy (total {len(healthy)})")
+
     healthy.sort(key=lambda x: x["latency"])
     return healthy

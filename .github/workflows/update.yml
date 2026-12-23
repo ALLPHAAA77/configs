@@ -34,6 +34,21 @@ jobs:
                   chmod +x "$RUNNER_TEMP/xray"
                   echo "XRAY_BIN=$RUNNER_TEMP/xray" >> "$GITHUB_ENV"
 
+            - name: Diagnose environment
+              run: |
+                  echo "=== Xray version ==="
+                  "$XRAY_BIN" version || echo "XRAY FAILED"
+                  echo "=== Xray file ==="
+                  ls -la "$XRAY_BIN"
+                  file "$XRAY_BIN" || true
+                  echo "=== Direct cloudflare test ==="
+                  curl -sS -o /dev/null -w "status=%{http_code} time=%{time_total}s\n" \
+                    --max-time 10 http://cp.cloudflare.com/generate_204 || echo "CURL FAILED"
+                  echo "=== DNS resolution ==="
+                  getent hosts cp.cloudflare.com || echo "DNS FAILED"
+                  echo "=== Python version ==="
+                  python --version
+
             - name: Build subscriptions
               env:
                   REAL_TEST: "1"
@@ -45,6 +60,8 @@ jobs:
                   TEST_PATH: "/generate_204"
                   TEST_BATCH: "75"
                   TEST_BUDGET: "1800"
+                  DEBUG_PROBE: "1"
+                  DEBUG_CONFIG: "1"
               run: python -u update.py
 
             - name: Commit changes
