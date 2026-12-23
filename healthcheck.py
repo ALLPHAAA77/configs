@@ -106,38 +106,87 @@ def _recvn(s, n):
     return buf
 
 
+
 def probe(port):
     """Latency in ms of one request through the SOCKS port, or None."""
     t0 = time.time()
+
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as s:
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=TIMEOUT
+        ) as s:
+
             s.settimeout(TIMEOUT)
+
+            # SOCKS5 greeting
             s.sendall(b"\x05\x01\x00")
+
             if _recvn(s, 2) != b"\x05\x00":
                 return None
+
+            # SOCKS5 CONNECT request
             h = T_HOST.encode()
-            s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + T_PORT.to_bytes(2, "big"))
-            head = _recvn(s, 4)
-            if head[1] != 0:
+
+            if len(h) > 255:
                 return None
-            _recvn(s, {1: 4, 4: 16}.get(head[3], 0) + 2) if head[3] != 3 else _recvn(s, _recvn(s, 1)[0] + 2)
+
             s.sendall(
-                f"GET {T_PATH} HTTP/1.1\\r\\n"
-                f"Host: {T_HOST}\\r\\n"
-                "User-Agent: v2ray-healthcheck/1.0\\r\\n"
-                "Connection: close\\r\\n\\r\\n".encode()
+                b"\x05\x01\x00\x03"
+                + bytes([len(h)])
+                + h
+                + T_PORT.to_bytes(2, "big")
             )
 
-            # TCP recv() can return a partial status line; read the full line.
+            head = _recvn(s, 4)
+
+            if head[0] != 5 or head[1] != 0:
+                return None
+
+            # Read SOCKS5 bound address
+            if head[3] == 1:
+                _recvn(s, 4 + 2)
+            elif head[3] == 4:
+                _recvn(s, 16 + 2)
+            elif head[3] == 3:
+                length = _recvn(s, 1)[0]
+                _recvn(s, length + 2)
+            else:
+                return None
+
+            # Send a valid HTTP request
+            request = (
+                f"GET {T_PATH} HTTP/1.1\r\n"
+                f"Host: {T_HOST}\r\n"
+                "User-Agent: v2ray-healthcheck/1.0\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            )
+
+            s.sendall(request.encode("ascii"))
+
+            # Read the complete HTTP status line
             with s.makefile("rb") as response:
                 status_line = response.readline(4096).strip()
 
-            match = re.match(rb"^HTTP/1\\.[01] ([0-9]{3})(?:\\s|$)", status_line)
-            if not match or int(match.group(1)) not in (200, 204):
+            # Validate HTTP response
+            match = re.match(
+                rb"^HTTP/1\.[01] ([0-9]{3})(?:\s|$)",
+                status_line
+            )
+
+            if not match:
                 return None
+
+            status = int(match.group(1))
+
+            if status not in (200, 204):
+                return None
+
             return (time.time() - t0) * 1000
+
     except Exception:
         return None
+
 
 
 def _wait_ready(proc, port, limit=10):
